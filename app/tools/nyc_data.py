@@ -23,6 +23,7 @@ _INTERNED = {"status", "borough", "complaint_type"}  # highly repetitive values
 # 512 MB of a free Render instance.
 CACHE_TTL = 30 * 60
 CACHE_MAX_ENTRIES = 30
+RETRY_ATTEMPTS = 3
 _cache = OrderedDict()  # key -> (expires_at, packed_rows)
 _inflight: dict = {}
 
@@ -66,9 +67,23 @@ async def _download(borough, complaint_type, days):
         "$limit": "10000",
     }
     t0 = time.perf_counter()
-    response = await _get_client().get(NYC_311_ENDPOINT, params=params)
+    # Socrata intermittently answers 503 "Service unavailable" (often instantly)
+    # for queries that succeed on the next try, so retry transient failures.
+    for attempt in range(RETRY_ATTEMPTS):
+        try:
+            response = await _get_client().get(NYC_311_ENDPOINT, params=params)
+            if response.status_code < 500 or attempt == RETRY_ATTEMPTS - 1:
+                break
+            logger.warning(f"311 fetch {borough}/{complaint_type}: HTTP {response.status_code}, retrying")
+        except httpx.TransportError as e:  # timeouts, connection resets
+            if attempt == RETRY_ATTEMPTS - 1:
+                raise
+            logger.warning(f"311 fetch {borough}/{complaint_type}: {e!r}, retrying")
+        await asyncio.sleep(1.5 * (attempt + 1))
     response.raise_for_status()
     rows = response.json()
+    if not isinstance(rows, list):
+        raise ValueError(f"unexpected 311 payload: {str(rows)[:200]}")
     logger.info(f"311 fetch {borough}/{complaint_type}: {len(rows)} rows in {time.perf_counter() - t0:.1f}s")
     return _pack(rows)
 
@@ -92,6 +107,10 @@ async def fetch_311_data(borough: str = None, complaint_type: str = None, days: 
     try:
         packed = await asyncio.shield(task)
     except Exception as e:
+        if hit:
+            # Serve the last good (expired) result rather than "0 complaints"
+            logger.error(f"Error fetching 311 data: {e}; serving stale cache for {key}")
+            return _unpack(hit[1])
         logger.error(f"Error fetching 311 data: {e}")
         return []
     finally:
