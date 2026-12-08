@@ -10,7 +10,32 @@ const BOROUGH_COORDS = {
   "STATEN ISLAND": { lat: 40.5795, lon: -74.1502, zoom: 12 },
 };
 
+const NYC_311_URL = 'https://data.cityofnewyork.us/resource/erm2-nwe9.json';
+const RECENT_DAYS = 14;
+
+// Sorting the full 311 dataset by created_date often times out (HTTP 503), so
+// always bound the query to recent records. Always resolves to an array.
+async function fetch311({ limit = 50, where = [] } = {}) {
+  const since = new Date(Date.now() - RECENT_DAYS * 24 * 60 * 60 * 1000)
+    .toISOString().slice(0, 19);
+  const params = new URLSearchParams({
+    $limit: String(limit),
+    $order: 'created_date DESC',
+    $where: [`created_date > '${since}'`, ...where].join(' AND '),
+  });
+  try {
+    const res = await fetch(`${NYC_311_URL}?${params}`);
+    if (!res.ok) throw new Error(`NYC 311 API returned HTTP ${res.status}`);
+    const data = await res.json();
+    return Array.isArray(data) ? data : [];
+  } catch (e) {
+    console.warn('NYC 311 fetch failed', e);
+    return [];
+  }
+}
+
 function processClientData(data, queryStr = "") {
+  if (!Array.isArray(data)) data = [];
   const validLocs = (data || []).filter(d => d.latitude && d.longitude);
   const boroughCounts = {};
   const typeCounts = {};
@@ -207,7 +232,6 @@ export function useGeminiLive() {
     if (isFetchingFallback.current) return;
     isFetchingFallback.current = true;
     try {
-      let whereClause = "";
       const lower = (queryText || "").toLowerCase();
 
       const boroughs = ["manhattan", "brooklyn", "queens", "bronx", "staten island"];
@@ -234,17 +258,10 @@ export function useGeminiLive() {
       if (foundBorough) conditions.push(`upper(borough)='${foundBorough.toUpperCase()}'`);
       if (foundType) conditions.push(`upper(complaint_type) LIKE '%${foundType.toUpperCase()}%'`);
 
-      if (conditions.length > 0) {
-        whereClause = `&$where=${encodeURIComponent(conditions.join(" AND "))}`;
-      }
+      let data = await fetch311({ limit: 80, where: conditions });
 
-      const url = `https://data.cityofnewyork.us/resource/erm2-nwe9.json?$limit=80&$order=created_date DESC${whereClause}`;
-      const res = await fetch(url);
-      let data = await res.json();
-
-      if (!Array.isArray(data) || data.length === 0) {
-        const fallbackRes = await fetch('https://data.cityofnewyork.us/resource/erm2-nwe9.json?$limit=50&$order=created_date DESC');
-        data = await fallbackRes.json();
+      if (data.length === 0) {
+        data = await fetch311({ limit: 50 });
       }
 
       const newCharts = processClientData(data, queryText);
@@ -352,8 +369,7 @@ export function useGeminiLive() {
 
     const fetchLatest = async () => {
       try {
-        const res = await fetch('https://data.cityofnewyork.us/resource/erm2-nwe9.json?$order=created_date DESC&$limit=50');
-        const data = await res.json();
+        const data = await fetch311({ limit: 50 });
         setFeed(data);
         setCharts(prev => prev || processClientData(data));
       } catch (e) {
