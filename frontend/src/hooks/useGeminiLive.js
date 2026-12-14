@@ -226,6 +226,10 @@ export function useGeminiLive() {
   const reconnectTimer = useRef(null);
   const processingTimeout = useRef(null);
   const lastUserQuery = useRef("");
+  // A question asked while the backend is still waking up (Render free tier
+  // cold start); sent as soon as the socket opens so the full AI report can
+  // replace the quick client-side one.
+  const pendingQuery = useRef(null);
   const isFetchingFallback = useRef(false);
 
   const fetchLiveNYCDataAndRender = useCallback(async (queryText) => {
@@ -310,6 +314,11 @@ export function useGeminiLive() {
         setStatus('connected');
         setIsProcessing(false);
         setError(null);
+        const pending = pendingQuery.current;
+        pendingQuery.current = null;
+        if (pending && Date.now() - pending.ts < 3 * 60 * 1000) {
+          socket.send(JSON.stringify({ type: 'text', text: pending.text }));
+        }
       };
       socket.onclose = () => {
         setStatus('disconnected');
@@ -348,7 +357,8 @@ export function useGeminiLive() {
           } else if (msg.type === 'user_transcript') {
             setUserTranscripts(prev => {
               const now = Date.now();
-              if (prev.some(t => t.text === msg.text && Math.abs(now - t.ts) < 5000)) {
+              if (prev.some(t => t.text === msg.text && Math.abs(now - t.ts) < 5000) ||
+                  prev[prev.length - 1]?.text === msg.text) {
                 return prev;
               }
               return [...prev, { text: msg.text, ts: now }];
@@ -409,6 +419,8 @@ export function useGeminiLive() {
         fetchLiveNYCDataAndRender(lastUserQuery.current);
       }, 45000);
     } else {
+      // Show a quick report now; the full AI report follows once connected
+      pendingQuery.current = { text, ts: userMsgTs };
       fetchLiveNYCDataAndRender(text);
     }
   }, [fetchLiveNYCDataAndRender]);
