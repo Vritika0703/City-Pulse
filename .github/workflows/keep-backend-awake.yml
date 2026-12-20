@@ -12,9 +12,21 @@ on:
 jobs:
   ping:
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 8
     steps:
       - name: Ping Render backend
+        # Render occasionally rate-limits GitHub's shared runner IPs (HTTP 429).
+        # That's not an outage, so warn instead of failing; real errors still fail.
         run: |
-          curl --fail --silent --show-error --max-time 120 --retry 2 --retry-delay 10 \
-            https://city-pulse-lu08.onrender.com/health
+          for attempt in 1 2 3; do
+            code=$(curl --silent --show-error --max-time 120 -o body.txt -w '%{http_code}' \
+              https://city-pulse-lu08.onrender.com/health || echo 000)
+            echo "Attempt $attempt: HTTP $code"
+            if [ "$code" = 200 ]; then cat body.txt; exit 0; fi
+            [ "$attempt" -lt 3 ] && sleep 30
+          done
+          if [ "$code" = 429 ]; then
+            echo "::warning::Render rate-limited the ping (HTTP 429); skipping this run."
+            exit 0
+          fi
+          exit 1
